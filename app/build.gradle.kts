@@ -76,9 +76,46 @@ android {
         }
     }
 
+    /**
+     * ★★★ 签名配置（2026-11-23 新增）。
+     *
+     * ============================ 为什么凭据读全局 gradle.properties ============================
+     * keystore 与密码**绝不能进项目仓库**（`*.jks` 已在 `.gitignore` 里）。
+     * 放在 `~/.gradle/gradle.properties`（用户级，不在项目内）的好处：
+     *   ① 换机器时只要拷那一个 jks + 那几行配置，**不碰项目代码**；
+     *   ② 项目本身可以被任何人 clone 后编译（没有凭据时自动退回 debug 签名）。
+     *
+     * ⚠️ 读取方式用 `providers.gradleProperty(...)`（配置期惰性求值）而不是
+     *   `project.findProperty(...)`：后者在 configuration cache 下容易拿到 null。
+     * ⚠️ 凭据缺失时**不报错**，只是 `release` 退回 debug 签名 —— 否则 clone 项目的人
+     *   会连 `assembleDebug` 都跑不了。但那样打出的 release 包**不能覆盖正式版安装**，
+     *   所以下面会打一条显眼的警告。
+     */
+    signingConfigs {
+        create("release") {
+            val storePath = providers.gradleProperty("HP_STORE_FILE").orNull
+            if (storePath != null && file(storePath).exists()) {
+                storeFile = file(storePath)
+                storePassword = providers.gradleProperty("HP_STORE_PASSWORD").orNull
+                keyAlias = providers.gradleProperty("HP_KEY_ALIAS").orNull
+                keyPassword = providers.gradleProperty("HP_KEY_PASSWORD").orNull
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
+            // ★ 有凭据就用 release 签名；没有就退回 debug（保证 clone 后仍可构建）
+            signingConfig = if (signingConfigs.getByName("release").storeFile != null) {
+                signingConfigs.getByName("release")
+            } else {
+                logger.warn(
+                    "⚠️ 未找到 HP_STORE_FILE（~/.gradle/gradle.properties）" +
+                        " ⇒ release 将用 debug 签名，产物**不能覆盖正式版安装**",
+                )
+                signingConfigs.getByName("debug")
+            }
         }
     }
 
