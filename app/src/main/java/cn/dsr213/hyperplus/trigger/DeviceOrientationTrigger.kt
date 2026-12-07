@@ -5,6 +5,8 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.SystemClock
 import android.util.Log
 import cn.dsr213.hyperplus.OrientationFusion
@@ -192,6 +194,34 @@ class DeviceOrientationTrigger(
     @Volatile
     private var started = false
 
+    /**
+     * ★★ 传感器回调专用线程（2026-11-23 新增）。
+     *
+     * ================= 为什么必须有（这是"装了模块就变卡"的一个直接原因） =================
+     * `SensorManager.registerListener` **不传 Handler 时，回调跑在调用方的 Looper 上**。
+     * 本类的 [start] 首次由 `AdaptiveEngine.start()` 在 **SystemUI 主线程**调用
+     * （`EngineHost.bootOn` 里那句 `Handler(Looper.getMainLooper()).post { eng.start() }`），
+     * ⇒ 三路传感器的回调**全部落在 SystemUI 主线程**。
+     *
+     * 主线程要画状态栏、发通知、处理锁屏与手势。它被传感器回调持续打断的后果不是
+     * "某个功能慢"，而是**整机手感发黏、掉帧** —— 这正是用户报的现象。
+     *
+     * ⚠️ 代价的具体量级**不要写死成"15Hz"**：`SENSOR_DELAY_UI` 只是"请求 66ms"，
+     *   实际采样率由 HAL 决定（本机 `dumpsys sensorservice` 里
+     *   `lsm6dsv320x_gyro` 的 `maxRate=476.19Hz`），系统也可能给得更慢。
+     *   不确定采样率，就更不该赌主线程 —— 这条改动的理由不依赖具体频率。
+     *
+     * ★ 与 `SplitTrigger.installHinge` 同一套路（那边一直是这么写的）：
+     *   自建 HandlerThread，`registerListener(..., Handler(thread.looper))`。
+     */
+    private var sensorThread: HandlerThread? = null
+
+    private fun sensorHandler(): Handler? {
+        val t = sensorThread ?: HandlerThread("hyperplus-sensor").apply { start() }
+            .also { sensorThread = it }
+        return runCatching { Handler(t.looper) }.getOrNull()
+    }
+
     // ---- 陀螺仪路的内部状态（只在主线程/传感器线程访问）----
     private var lastGyroAtMs = 0L
     private var motionEndAtMs = 0L
@@ -202,20 +232,36 @@ class DeviceOrientationTrigger(
         val s = sensor
         val g = gyro
         val gr = gravity
+        // ★★ 回调统一投到自建线程（见 [sensorHandler] 的注释）。
+        //   Handler 取不到（线程起不来）时退回 null = 老行为（回调落调用线程），
+        //   宁可维持原样也不让触发层整个不可用。
+        val h = sensorHandler()
         var ok = false
         if (s != null) {
-            ok = sensorManager.registerListener(this, s, SensorManager.SENSOR_DELAY_NORMAL) || ok
+            ok = (if (h != null) {
+                sensorManager.registerListener(this, s, SensorManager.SENSOR_DELAY_NORMAL, h)
+            } else {
+                sensorManager.registerListener(this, s, SensorManager.SENSOR_DELAY_NORMAL)
+            }) || ok
         }
         if (g != null) {
             // ★ 注意这里注册的是**三个**传感器，onSensorChanged 里按 type 分流。
             //   旧实现只注册了 device_orientation —— 手机平放时它静默，整个引擎就瞎了。
-            ok = sensorManager.registerListener(this, g, SensorManager.SENSOR_DELAY_UI) || ok
+            ok = (if (h != null) {
+                sensorManager.registerListener(this, g, SensorManager.SENSOR_DELAY_UI, h)
+            } else {
+                sensorManager.registerListener(this, g, SensorManager.SENSOR_DELAY_UI)
+            }) || ok
         }
         if (gr != null) {
-            // ★ 重力路用 SENSOR_DELAY_UI（~66ms ≈ 15Hz）：与陀螺/投票窗口（~700ms）匹配，
+            // ★ 重力路用 SENSOR_DELAY_UI（请求 ~66ms）：与陀螺/投票窗口（~700ms）匹配，
             //   又足够跟得上一整次 90° 翻转。TYPE_GRAVITY 是虚拟传感器、成本很低；
             //   若退化成裸加速度计也没关系（本类自己做低通，见 [onGravity]）。
-            ok = sensorManager.registerListener(this, gr, SensorManager.SENSOR_DELAY_UI) || ok
+            ok = (if (h != null) {
+                sensorManager.registerListener(this, gr, SensorManager.SENSOR_DELAY_UI, h)
+            } else {
+                sensorManager.registerListener(this, gr, SensorManager.SENSOR_DELAY_UI)
+            }) || ok
         }
         started = ok
         Log.i(
@@ -239,6 +285,15 @@ class DeviceOrientationTrigger(
         // 清零反而会让"刚启动那一瞬间"拿 (0,0) 当成平放。这里只清时间戳，
         // 让 gravityFresh() 立刻返回 false，避免拿停用期间的陈旧值当方向。
         gravityAtMs = 0L
+        // ★ 传感器线程一并收掉（2026-11-23）：不这么做的话，每轮"退后台让位 / 回前台恢复"
+        //   都会泄漏一个 HandlerThread。本类支持 start/stop 复用，而 stop 是会被反复调的
+        //   （见 [started] 的幂等说明），不回收就是稳步泄漏。
+        // ⚠️ 先 unregisterListener 再 quit：顺序反了的话，quit 之后仍可能有在途的
+        //   回调投到已死的 Looper 上（会安静丢掉，不崩，但也没必要留这个不确定性）。
+        runCatching {
+            sensorThread?.quitSafely()
+        }.onFailure { Log.w(TAG, "停止传感器线程失败（已忽略）", it) }
+        sensorThread = null
         Log.i(TAG, "触发层停止")
     }
 
