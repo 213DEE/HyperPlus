@@ -2,6 +2,34 @@
 
 > 本文件自 `0.9.0-Alpha` 起建立，更早版本没有逐条留档。
 
+## 0.10.0-Alpha
+
+这一版没有新功能，全部是占用优化。引擎跑在系统界面进程里，改的都是它一直在白付的成本。
+
+### 占用优化 / Performance
+
+- **相机改为按需加载**。以前每次系统界面起来都会初始化相机：拉起相机服务、枚举全部前摄、逐个读 `CameraCharacteristics`（每次都是 binder 往返）。而相机只在人脸模式与标定下才有意义，半自动和跟随系统一行帧都不采。
+  现在先判档位，用不到就整段跳过，日志写「相机暂不初始化」。模式从半自动切到人脸时另行补调，切回去不拆相机。
+- **ML Kit 环境改为按需准备**。以前启动时无条件预载 8.6 MB native 库并初始化 `MlKitContext`。现在先读全局档位与逐应用点名，只要没有任何一档是人脸模式就整段跳过，日志写「跳过 ML Kit 环境准备」。
+  判断必须在配置通道装好之后才能做（模式本身要先读得到），所以调用点从启动流程前段挪到了配置就位之后。
+- **传感器回调迁出主线程**。`registerListener` 不传 Handler 时回调跑在调用方的 Looper 上，而本模块是在系统界面主线程调用的 —— 三路传感器（方向、陀螺、重力）的回调全部落在主线程，持续打断状态栏绘制、通知与手势处理。
+  现在自建 `HandlerThread`，与分屏的折叠钩子同一套路。线程起不来时退回原行为，不让触发层整个不可用。
+- **每次转动的日志开销**。以前每次转一下手机都要做三件事：新建一个 `SimpleDateFormat`、整份复制 61 个字段的界面状态、再建一个 List 取前 16 条。
+  现在拆成两条路：高频事件只写 logcat；只有里程碑（启动、模式切换、旋转生效、出错）才更新界面列表。时间格式化改为按线程复用的 `ThreadLocal`。
+- **省掉一次重复的系统读取**。接管自动旋转那段代码里，同一个自动旋转偏好在两处各读一次，两次都是 binder IPC。现在只读一次。
+
+### 修复 / Fixed
+
+- **转屏会打断其它手指正在做的操作**。转屏要写系统方向，会触发全局显示重配，所有窗口收到 `onConfigurationChanged`，进行中的触摸流被系统 CANCEL —— 如果另一根手指正在别处滑动、拖拽或玩游戏，那一串操作会被硬生生掐断。
+  现在抬起时若仍有第二指在屏，直接放弃本次旋转，按钮保留，松手后再点即可。代价是双指时点这个按钮不生效，但这个按钮本来就是单指操作。
+- **转屏写入原本跑在 `ACTION_UP` 的事件栈里**。写方向之前有两次系统设置读、一次写，全是 binder IPC，连本次 UP 事件都还没派发完就开始了。现在延后到本次输入事件收尾之后再执行。
+
+### 其他 / Internal
+
+- 新增正式签名配置：凭据从项目外的 `~/.gradle/gradle.properties` 读取，keystore 与密码不入库。没有凭据时自动退回 debug 签名并打警告，保证 clone 后仍可构建。
+
+---
+
 ## 0.9.0-Alpha
 
 ### 新增 / Added
@@ -35,6 +63,32 @@
 ---
 
 ## English
+
+### Performance
+
+- **Camera loads on demand.** Previously every SystemUI start initialised the camera: started the camera service, enumerated every front camera and read each `CameraCharacteristics` over binder. The camera only matters in Face mode and during calibration — Semi-auto and Follow-system never capture a single frame.
+  Now the mode is checked first and the whole block is skipped when unused; the log says "camera not initialised". Switching from Semi-auto to Face triggers it separately, and switching back does not tear it down.
+- **ML Kit is prepared on demand.** The 8.6 MB native library and `MlKitContext` used to be initialised unconditionally at startup. Now the global mode and per-app overrides are read first, and if no mode is Face the whole block is skipped; the log says "skipping ML Kit setup".
+  The check has to happen after the config channel is up (the mode itself must be readable), so the call site moved from early startup to after the config is in place.
+- **Sensor callbacks moved off the main thread.** Without a Handler, `registerListener` delivers callbacks on the caller's Looper — and this module registers from the SystemUI main thread, so all three sensors (orientation, gyro, gravity) were interrupting status bar drawing, notifications and gesture handling.
+  Now they run on a dedicated `HandlerThread`, the same approach the split-screen fold hook already used. If the thread cannot start, the old behaviour is kept rather than disabling the trigger layer.
+- **Per-rotation logging cost.** Every rotation used to allocate a `SimpleDateFormat`, copy the entire 61-field UI state and build a new list truncated to 16 entries.
+  Now high-frequency events only go to logcat; only milestones (startup, mode change, rotation applied, errors) update the UI list. Timestamp formatting is a per-thread `ThreadLocal`.
+- **One redundant system read removed.** The auto-rotate preference was read twice in the takeover path, each read a binder round trip. Now read once.
+
+### Fixed
+
+- **A rotation could cancel another finger's gesture.** Writing the system orientation triggers a global display reconfiguration, every window gets `onConfigurationChanged`, and in-progress touch streams are CANCELled — if a second finger was sliding, dragging or playing, that sequence was cut off mid-action.
+  Now, if another finger is still down on lift, the rotation is skipped; the button stays and can be tapped again after release. The trade-off is that tapping it with two fingers does nothing, which is acceptable for a single-finger control.
+- **The rotation write ran inside the `ACTION_UP` event stack.** Two settings reads and one write — all binder IPC — happened before the UP event had even finished dispatching. It is now deferred until the current input event has completed.
+
+### Internal
+
+- **Release signing config added**: credentials are read from `~/.gradle/gradle.properties`, outside the repository; the keystore and passwords are never committed. Without credentials the build falls back to debug signing with a warning, so a fresh clone still builds.
+
+---
+
+## 0.9.0-Alpha — English
 
 ### Added
 

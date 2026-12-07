@@ -25,7 +25,7 @@ LSPosed 模块，为小米 18 Fold 提供系统未内置的功能。引擎常驻
 | LSPosed | 支持 libxposed API 101 及以上（1.8 及更早不行） |
 | CPU | arm64-v8a |
 | 摄像头 | 前置摄像头（人脸模式用它判方向） |
-| 空间 | APK 约 41 MB ＋ 原生库约 8.6 MB |
+| 空间 | APK 约 43 MB（含原生库约 9.6 MB） |
 | 其它 | 不需要 GMS、不需要联网下模型 |
 
 作用域只勾 `com.android.systemui`，HyperPlus 自己不用勾。不用给任何权限。
@@ -37,6 +37,18 @@ LSPosed 模块，为小米 18 Fold 提供系统未内置的功能。引擎常驻
 退至后台、锁屏、划掉、清理后台均不影响运行；重启后自动恢复。
 
 > 📌 只在小米 18 Fold（HyperOS 4）上测试过。其它小米折叠屏理论可用，未实测。换机型请在「方向」卡里核对展开方向。
+
+### 资源占用
+
+引擎跑在系统界面进程里，它的开销直接就是你的手感。0.10.0-Alpha 把几处一直白付的成本改成了按需：
+
+- **相机**：半自动和跟随系统不再开相机。以前系统界面每次重启都要拉起相机服务、把前摄逐个探测一遍，这两种模式根本用不到。
+- **ML Kit**：没有人脸模式就不预载那 8.6 MB 的 native 库，跳过时日志写「跳过 ML Kit 环境准备」。
+- **传感器**：三路回调搬到模块自己的线程，不再占系统界面主线程。
+- **转屏写入**：延后到触摸事件收尾之后，转屏不会再打断别的手指正在做的操作。
+- **日志**：每次转动不再整份复制界面状态。
+
+相机没开时日志写「相机暂不初始化」，可以自己到 logcat 核对。
 
 ### 功能
 
@@ -119,7 +131,7 @@ LSPosed module that adds features the Xiaomi 18 Fold does not ship with. The eng
 | LSPosed | libxposed API 101 or newer (1.8 and older will not work) |
 | CPU | arm64-v8a |
 | Camera | Front camera (the Face mode uses it to detect direction) |
-| Storage | ~41 MB APK + ~8.6 MB native libraries |
+| Storage | ~43 MB APK (including ~9.6 MB of native libraries) |
 | Other | no Google Play Services, no model download |
 
 Scope: tick `com.android.systemui` only. HyperPlus itself does not need to be ticked. No permissions to grant.
@@ -131,6 +143,18 @@ Scope: tick `com.android.systemui` only. HyperPlus itself does not need to be ti
 Backgrounding, locking, swiping it away or clearing it from Recents make no difference; a reboot restores it.
 
 > 📌 Tested only on the Xiaomi 18 Fold (HyperOS 4). Other Xiaomi foldables should work but are untested. On a different model, confirm the unfold orientation on the "Orientation" card.
+
+### Resource use
+
+The engine runs inside SystemUI, so its cost is your device's responsiveness. 0.10.0-Alpha only pays for what it actually uses:
+
+- **Camera**: Semi-auto and Follow-system no longer open the camera. Previously every SystemUI restart started the camera service and probed each front camera, which neither mode uses.
+- **ML Kit**: The 8.6 MB native library is not preloaded unless a face mode exists.
+- **Sensors**: Callbacks run on the module's own thread, not SystemUI's main thread.
+- **Rotation write**: Deferred until the current touch event has finished, so a rotation no longer cancels a gesture in progress elsewhere.
+- **Logging**: No longer copies the whole UI state on every rotation.
+
+The log shows "camera not initialised" when the camera is skipped.
 
 ### Features
 
