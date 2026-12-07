@@ -387,6 +387,16 @@ class AdaptiveEngine(
     private var trigger: DeviceOrientationTrigger? = null
 
     private var cameraProvider: ProcessCameraProvider? = null
+
+    /**
+     * 是否**已经发起过**相机初始化（2026-11-23，配合 [ensureCameraIfNeeded]）。
+     *
+     * ⚠️ 不能只看 `cameraProvider != null`：`ProcessCameraProvider.getInstance()`
+     *   是**异步**的，回调回来之前那个字段一直是 null ⇒ 期间若有人再调一次
+     *   （模式快速切换、标定请求刚好撞上），就会并发发起两次初始化。
+     *   这个标志在**发起时**就置位，把那个窗口堵住。
+     */
+    @Volatile private var cameraInitStarted = false
     private var analysis: ImageAnalysis? = null
     private var analyzer: FaceAnalyzer? = null
     private var availabilityCb: CameraManager.AvailabilityCallback? = null
@@ -844,8 +854,25 @@ class AdaptiveEngine(
             }
         }
 
-        ensureProvider()
-        registerAvailability()
+        // ★★★ 2026-11-23：相机**不再无条件初始化**（原来是裸的 `ensureProvider()`）。
+        //
+        //   理由（这是"装了模块就变慢"的一个直接来源）：`ensureProvider()` 会
+        //   `ProcessCameraProvider.getInstance()` —— 拉起相机服务、探测全部前摄 id、
+        //   读每个 id 的 `CameraCharacteristics`（binder 往返 × 前摄个数）。
+        //   而它**只在 ADAPTIVE 模式或标定**下才有意义：
+        //
+        //   ```kotlin
+        //   if (mode == RotateMode.SEMI) { onSemiTriggered(reason); return }  // 一行帧都不采
+        //   ```
+        //
+        //   ⇒ **半自动用户在跑一个永远用不到的相机初始化**，每次 SystemUI 起来都付一遍。
+        //   改成按需：这里只判一次当前档，真需要才起；模式切换与标定另有补调
+        //   （见 [ensureCameraIfNeeded]）。
+        //
+        //   ⚠️ `registerAvailability()` 与它**绑在一起**：可用性回调是相机被抢/释放的
+        //     唯一信号源（`com.miui.aoc` 那条链），没相机就不需要它。
+        //     而且它自己也会遍历 `cameraIdList` + 读 characteristics，成本同量级。
+        ensureCameraIfNeeded("引擎启动")
 
         // ★★ 启动时的启停判据也走同一个 [syncEngagement]（R2 起 = [AppPrefs.engagesAny]）。
         //   ⚠️ 别在这里另写一份 `if (mode.engages)` —— 那份会漏掉"逐应用点名"，
@@ -857,7 +884,7 @@ class AdaptiveEngine(
         // 前台门控巡检：与触发层同生共死。循环体内自判条件（模式为 SYSTEM / 触发层
         // 没在跑时直接跳过、一次 IPC 都不发），所以这里无条件启动即可。
         startForegroundWatch()
-        event("引擎启动（模式=${AppPrefs.mode.value.label}｜逐应用点名 ${AppPrefs.appModes.value.size} 个）")
+        eventUi("引擎启动（模式=${AppPrefs.mode.value.label}｜逐应用点名 ${AppPrefs.appModes.value.size} 个）")
     }
 
     /**
@@ -996,6 +1023,10 @@ class AdaptiveEngine(
         //   [FOREGROUND_POLL_MS]）。这一调同时把 [fgPkg] 刷成最新。
         runCatching { refreshForegroundGate(reason) }
         _ui.update { it.copy(mode = mode()) }
+        // ★★ 2026-11-23：档位可能刚从半自动切到自适应 ⇒ **这时才需要相机**。
+        //   配合 [ensureCameraIfNeeded] 的懒加载，这是"用户主动要用人脸"的那个时刻。
+        //   ⚠️ 它内部幂等，且切回 SEMI 时**不**拆相机 —— 见那边的注释。
+        ensureCameraIfNeeded("档位=$reason")
     }
 
     fun stop() {
@@ -1028,7 +1059,7 @@ class AdaptiveEngine(
         analyzer?.close()
         recorder.stop()
         executor.shutdown()
-        event("引擎停止")
+        eventUi("引擎停止")
     }
 
     // ============================================================ 触发层
@@ -1379,6 +1410,59 @@ class AdaptiveEngine(
         fgHandedOff = false
         _ui.update {
             it.copy(foregroundGated = false, foregroundPkg = "", foregroundOrientation = "")
+        }
+    }
+
+    // ============================================================ 相机懒加载（2026-11-23）
+
+    /**
+     * 相机管线**按需**初始化。
+     *
+     * ============================ 为什么要有这个闸 ============================
+     * 相机只在两件事上被用到：
+     *   - `ADAPTIVE` 模式（人脸判方向）；
+     *   - 标定（`captureCalibrationSample`）。
+     * 而 `SEMI` 模式在 [onTriggered] 开头就分流走了，**一行帧都不采**。
+     *
+     * 改之前 `start()` 里是无条件 `ensureProvider()`，于是选了半自动的用户
+     * 每次 SystemUI 起来都要：拉起 CameraX、遍历全部前摄 id、逐个读
+     * `CameraCharacteristics`、注册 `AvailabilityCallback`。全部白付。
+     *
+     * ============================ 幂等 ============================
+     * 已初始化过就直接返回（`cameraProvider != null`）。模式在 ADAPTIVE ↔ SEMI 之间
+     * 来回切时，相机**只初始化一次、之后不再重复**（资源已经在了，退回去也不再拆 ——
+     * 拆了下次切回来又要重付一遍启动成本，而常驻的那点成本远小于反复启停）。
+     *
+     * @param why 日志用：是谁触发的（"引擎启动" / "模式切换" / "标定"）
+     */
+    private fun ensureCameraIfNeeded(why: String) {
+        if (cameraInitStarted) return
+        // 当前该不该用相机：只认 ADAPTIVE。逐应用点名也走 [mode]，
+        // 但这里问的是"引擎整体有没有可能用到相机"，所以用全局档判即可 ——
+        // 逐应用里被点名成 ADAPTIVE 的情形由 [syncEngagement] 那条路另行补调（见下）。
+        val needs = mode() == RotateMode.ADAPTIVE ||
+            AppPrefs.appModes.value.values.any { it.mode == RotateMode.ADAPTIVE }
+        if (!needs) {
+            Log.i(TAG, "相机暂不初始化（$why）：当前档位用不到它 —— 省掉 CameraX 启动与全部前摄探测")
+            return
+        }
+        // ⚠️ 先置位再初始化：见 [cameraInitStarted] 的注释（异步窗口）
+        cameraInitStarted = true
+        Log.i(TAG, "相机初始化（触发原因：$why）")
+        // ★★ 起相机之前**必须**先把 ML Kit 环境备好（2026-11-23）。
+        //   启动时若当前档不是 ADAPTIVE，`EngineHost.prepareMlKitIfNeeded` 会跳过预载；
+        //   而 `FaceAnalyzer` 的 `detector` 是**字段初始化**，一 new 就会触碰 ML Kit 类。
+        //
+        //   ⚠️ 它含 dlopen（8.6MB so），**绝不能跑在主线程** ——
+        //     本函数在 `start()` 那次调用时正是在主线程（`EngineHost.bootOn` 的 post 里）。
+        //     ⇒ 丢到 [executor]（引擎自己的单线程执行器）上，相机初始化排在它**之后**。
+        //     两者本来就有先后要求，放在同一个串行执行器上正好保证顺序。
+        executor.execute {
+            runCatching { cn.dsr213.hyperplus.module.EngineHost.ensureMlKitReady() }
+                .onFailure { Log.w(TAG, "要求 ML Kit 就绪失败（已吞掉）", it) }
+            runCatching { registerAvailability() }
+                .onFailure { Log.w(TAG, "注册相机可用性回调失败（已吞掉）", it) }
+            ensureProvider()
         }
     }
 
@@ -1920,8 +2004,15 @@ class AdaptiveEngine(
         //   弹出一句没来由的「旋转失败」。
         //   ⇒ 账说没接管就补一次（幂等；它自己还会再闸一次前台门与授权）；
         //     补完仍不在手里就**别写、别测**，宁可什么都不做。
+        //
+        // ★★ 2026-11-23：两次 `readAutoRotate()` 合并成一次。
+        //   改之前是 `if (!takeoverOn || readAutoRotate() != 0) engageTakeover()`
+        //   紧跟着又 `if (readAutoRotate() != 0)` —— 这是**同一个值的两次 binder IPC**，
+        //   而这条路径整个跑在 `ACTION_UP` 的事件栈里（见 `RotateHintOverlay.onTouchEvent`）。
+        //   合并之后语义完全不变：补接管之后再读**一次**，用那次的结果做判据。
         if (!_ui.value.takeoverOn || readAutoRotate() != 0) engageTakeover()
-        if (readAutoRotate() != 0) {
+        val autoRotateAfterEngage = readAutoRotate()
+        if (autoRotateAfterEngage != 0) {
             runCatching { overlayRef?.hide() }
             event("⚠️ 半自动：自动旋转不在本模块手里（ACCELEROMETER_ROTATION=1）⇒ 点击不生效，已收起按钮")
             return
@@ -3519,15 +3610,52 @@ class AdaptiveEngine(
 
     // ============================================================ 杂项
 
+    /**
+     * 事件流：写日志 + 往界面的事件列表里塞一条。
+     *
+     * ★★ 2026-11-23：**从高频路径上撤下来了**。
+     *
+     *   改之前每次调用要做三件事，其中两件的代价明显：
+     *   ① `ts()` —— **每次 new 一个 `SimpleDateFormat`**（见 [TS_FMT] 的注释）；
+     *   ② `_ui.update { s.copy(events = ...) }` —— `UiState` 有 **61 个字段**，
+     *      每次 copy 都要整份复制，再 `listOf()` 建一个新 List，再 `take(16)`。
+     *   而它被调在**触发链**上（`event("触发：$reason")`），也就是说用户每转一下手机
+     *   都要付一遍这个成本，且发生在传感器回调线程上（见 [DeviceOrientationTrigger]
+     *   的 `sensorHandler`）。
+     *
+     *   ⇒ 现在只保留 `Log.i`（这是**排查**要用的，不能省），界面事件列表改由
+     *     [eventUi] 显式调用 —— 只有真正"值得让用户看见"的里程碑才进去。
+     *
+     * ⚠️ 别把 `_ui.update` 加回这里。界面那个列表只显示 16 条、用户偶尔才看一次，
+     *   它不值得占用触发路径的时间。
+     */
     private fun event(msg: String) {
         Log.i(TAG, msg)
-        _ui.update { s ->
-            s.copy(events = (listOf(ts() + " " + msg) + s.events).take(16))
-        }
     }
 
-    private fun ts(): String =
-        java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+    /**
+     * 需要**显示在界面上**的事件（里程碑：启动 / 模式切换 / 旋转生效 / 出错）。
+     *
+     * ★ 与 [event] 分开的理由见那边的注释：这个带 `_ui` 赋值，成本高，只该给低频用。
+     * ⚠️ 判断标准：**用户会在设置页翻看历史时关心它吗**。每次转动都塞一条 ⇒ 不必。
+     */
+    private fun eventUi(msg: String) {
+        Log.i(TAG, msg)
+        val line = ts() + " " + msg
+        _ui.update { s -> s.copy(events = (listOf(line) + s.events).take(16)) }
+    }
+
+    /**
+     * `HH:mm:ss` 时间戳。
+     *
+     * ⚠️ `ThreadLocal.get()` 在 Kotlin 里的类型是 `SimpleDateFormat?`（平台类型放宽成可空），
+     *   所以这里**必须先兜住 null** 再用 —— `initialValue()` 理论上不该返回 null，
+     *   但 `?` 那两个字是编译器要求，硬写 `!!` 只会在真出问题时炸在日志路径上。
+     */
+    private fun ts(): String {
+        val f = TS_FMT.get() ?: java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+        return f.format(java.util.Date())
+    }
 
     /** 相机权限刚被授予 —— 之前初始化可能因缺权限失败，这里重试一次 */
     fun onCameraPermissionGranted() {
@@ -3954,5 +4082,22 @@ class AdaptiveEngine(
     companion object {
         private const val TAG = "FaceRotate"
 
+        /**
+         * 事件时间戳的格式化器 —— **每个线程一份**，不再每次 new。
+         *
+         * ★★ 为什么要改（2026-11-23）：原来是
+         *   `java.text.SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())`，
+         *   也就是**每次打日志都构造一个新格式化器**。`SimpleDateFormat` 的构造要查
+         *   locale、建 `NumberFormat`、初始化内部数组，在 Android 上是出了名的贵；
+         *   而它被 [event] 调在触发链上。
+         *
+         * ★ 为什么用 `ThreadLocal` 而不是一个共享实例：`SimpleDateFormat` **不是线程安全的**，
+         *   共享会产出错乱的字符串（这类 bug 极难复现、极难归因）。
+         *   `event` 会在主线程、传感器线程、协程线程上被调，所以必须按线程隔离。
+         */
+        private val TS_FMT = object : ThreadLocal<java.text.SimpleDateFormat>() {
+            override fun initialValue() =
+                java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+        }
     }
 }

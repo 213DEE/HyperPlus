@@ -16,6 +16,7 @@ import cn.dsr213.hyperplus.BOOT_BREAKER_THRESHOLD
 import cn.dsr213.hyperplus.BOOT_HEALTHY_WINDOW_MS
 import cn.dsr213.hyperplus.EngineErrors
 import cn.dsr213.hyperplus.PrefsBridge
+import cn.dsr213.hyperplus.RotateMode
 import cn.dsr213.hyperplus.ScreenForm
 import cn.dsr213.hyperplus.bootBreakerTripped
 import kotlinx.coroutines.CoroutineScope
@@ -257,10 +258,11 @@ internal object EngineHost {
             )
         }.onFailure { Log.w(TAG, "启动计数写失败（不影响本次启动）", it) }
 
-        // ① + ② ML Kit 的宿主环境（必须在任何 ML Kit 类被触碰之前）
-        val notes = runCatching { HostEnv.prepare(hostCtx, appCtx, classLoader) }
-            .getOrElse { listOf("❌ 宿主环境准备异常：${it.javaClass.simpleName}: ${it.message}") }
-        notes.forEach { Log.i(TAG, "  [env] $it") }
+        // ① + ② ML Kit 的宿主环境 —— ★★★ 2026-11-23 起**按需**，且**挪到配置就位之后**。
+        //
+        //   ⛔ 这里**不要**放调用：真正的调用在 ③.6（`AppPrefs.initHost` 之后）。
+        //     原因是判断"要不要 ML Kit"必须读模式，而模式的真身要等配置通道装好才拿得到。
+        //     调用点与完整理由见下面的 `prepareMlKitIfNeeded` 调用处与函数注释。
 
         // ★★ ③ 配置**广播通道**：注册接收者 + 把 `Settings` 里的镜像读回来 + 必要时反向问 App 要一份。
         //
@@ -276,6 +278,9 @@ internal object EngineHost {
 
         // ③.5 配置后端 = 跨进程镜像（读 App 改的值，实时跟随）。**必须在上一行之后**。
         AppPrefs.initHost(hostCtx)
+
+        // ③.6 ML Kit 宿主环境（按需）—— 必须在 `initHost` 之后，见函数注释。
+        prepareMlKitIfNeeded(hostCtx, appCtx, classLoader)
 
         // ④ 主线程：lifecycle 与 LifecycleRegistry 都有 checkMainThread()
         Handler(Looper.getMainLooper()).post {
@@ -379,6 +384,65 @@ internal object EngineHost {
     //   而 App 侧引擎已经不存在（用户拍板"只保留 SystemUI 的引擎"），
     //   这个判断再也没有下游，留着只是多一份要维护的协议。
     //   "引擎活着吗"改由 STATE 的 `phase=` 与 HEARTBEAT 回答 —— 更直接，也更难说谎。
+
+    /**
+     * ML Kit 宿主环境**按需**准备（2026-11-23 新增）。
+     *
+     * 判据：当前档位（全局 + 逐应用点名）里**有没有任何一档是 ADAPTIVE**。
+     * 没有就整个跳过 —— 省掉 8.6MB native 预载 + `MlKitContext` 初始化。
+     *
+     * ⚠️ 必须在 [AppPrefs.initHost] 之后调（理由见调用点的注释）。
+     * ⚠️ 只跑一次：`mlKitPrepared` 防止模式来回切时重复 preload。
+     */
+    private fun prepareMlKitIfNeeded(hostCtx: Context, appCtx: Context?, classLoader: ClassLoader?) {
+        if (mlKitPrepared) return
+        val globalMode = AppPrefs.mode.value
+        val perAppAdaptive = AppPrefs.appModes.value.values.any { it.mode == RotateMode.ADAPTIVE }
+        if (globalMode != RotateMode.ADAPTIVE && !perAppAdaptive) {
+            Log.i(TAG, "跳过 ML Kit 环境准备（全局档=$globalMode，无逐应用点名自适应）⇒ 省掉 native 预载与初始化")
+            BootReport.note("ML Kit 环境按需跳过（档位=$globalMode）")
+            return
+        }
+        mlKitPrepared = true
+        Log.i(TAG, "准备 ML Kit 环境（全局档=$globalMode，逐应用点名=$perAppAdaptive）")
+        val notes = runCatching { HostEnv.prepare(hostCtx, appCtx, classLoader) }
+            .getOrElse { listOf("❌ 宿主环境准备异常：${it.javaClass.simpleName}: ${it.message}") }
+        notes.forEach { Log.i(TAG, "  [env] $it") }
+    }
+
+    /**
+     * 运行期补准备 ML Kit（档位从半自动切到自适应时）。
+     *
+     * ★ 为什么需要这条回程路：[prepareMlKitIfNeeded] 只在启动时跑一次，
+     *   而模式可以在运行期改（快捷开关 / 界面 / 逐应用点名）。
+     *   `AdaptiveEngine.ensureCameraIfNeeded` 决定要起相机时调它 —— 那时才预载 native。
+     *
+     * ⚠️ 必须在**任何 ML Kit 类被触碰之前**完成：调用点在起相机分支开头，
+     *   而 `FaceAnalyzer`（唯一触碰 ML Kit 的地方）是在那之后的相机回调里才 new 的。
+     * ⚠️ **清掉 `mlKitPrepared` 后必须重新置位**：失败也不重试 ——
+     *   它失败通常是确定性的（缺 so / 类加载不到），反复 dlopen 只会白烧。
+     */
+    fun ensureMlKitReady() {
+        if (mlKitPrepared) return
+        val ctx = resumeHostCtx ?: return
+        val appCtx = resumeAppCtx
+        val cl = resumeClassLoader
+        if (!HostEnv.userUnlocked(ctx)) {
+            Log.w(TAG, "要求 ML Kit 就绪，但用户尚未解锁 ⇒ 跳过（下次启动再试）")
+            return
+        }
+        mlKitPrepared = true
+        Log.i(TAG, "运行时补准备 ML Kit 环境（档位切到自适应）")
+        runCatching { HostEnv.prepare(ctx, appCtx, cl) }
+            .onSuccess { notes -> notes.forEach { Log.i(TAG, "  [env] $it") } }
+            .onFailure { Log.w(TAG, "运行时准备 ML Kit 失败（已吞掉）", it) }
+    }
+
+    /**
+     * 是否已经准备过 ML Kit 环境（见 [prepareMlKitIfNeeded]）。
+     * 与 [HostEnv.prepare] 的成败无关 —— 失败也不重试（理由见 [ensureMlKitReady]）。
+     */
+    @Volatile private var mlKitPrepared = false
 
     /**
      * 装上「标定请求」通道：App 写自己的 prefs，这里通过 [ModulePrefs] 的文件监控收到通知。
