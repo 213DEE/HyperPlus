@@ -40,13 +40,13 @@ LSPosed 模块，为小米 18 Fold 提供系统未内置的功能。引擎常驻
 
 ### 资源占用
 
-引擎跑在系统界面进程里，它的开销直接就是你的手感。0.10.0-Alpha 把几处一直白付的成本改成了按需：
+引擎跑在系统界面进程里，它占多少直接影响整机流畅度。0.10.0-Alpha 把这几处改成了按需：
 
 - **相机**：半自动和跟随系统不再开相机。以前系统界面每次重启都要拉起相机服务、把前摄逐个探测一遍，这两种模式根本用不到。
-- **ML Kit**：没有人脸模式就不预载那 8.6 MB 的 native 库，跳过时日志写「跳过 ML Kit 环境准备」。
+- **ML Kit**：没有人脸模式就不预载那 8.6 MB 的 native 库。跳过时日志写「跳过 ML Kit 环境准备」。
 - **传感器**：三路回调搬到模块自己的线程，不再占系统界面主线程。
 - **转屏写入**：延后到触摸事件收尾之后，转屏不会再打断别的手指正在做的操作。
-- **日志**：每次转动不再整份复制界面状态。
+- **日志**：每次转动不再复制一遍整份界面数据。
 
 相机没开时日志写「相机暂不初始化」，可以自己到 logcat 核对。
 
@@ -146,15 +146,15 @@ Backgrounding, locking, swiping it away or clearing it from Recents make no diff
 
 ### Resource use
 
-The engine runs inside SystemUI, so its cost is your device's responsiveness. 0.10.0-Alpha only pays for what it actually uses:
+The engine runs inside SystemUI, so what it uses is what your device pays. 0.10.0-Alpha made these load only when needed:
 
-- **Camera**: Semi-auto and Follow-system no longer open the camera. Previously every SystemUI restart started the camera service and probed each front camera, which neither mode uses.
-- **ML Kit**: The 8.6 MB native library is not preloaded unless a face mode exists.
+- **Camera**: Semi-auto and Follow-system no longer open it. Previously every SystemUI restart started the camera service and probed each front camera, which neither mode uses.
+- **ML Kit**: The 8.6 MB native library is not preloaded unless a face mode exists. The log says "skipping ML Kit setup" when it is skipped.
 - **Sensors**: Callbacks run on the module's own thread, not SystemUI's main thread.
 - **Rotation write**: Deferred until the current touch event has finished, so a rotation no longer cancels a gesture in progress elsewhere.
 - **Logging**: No longer copies the whole UI state on every rotation.
 
-The log shows "camera not initialised" when the camera is skipped.
+The log says "camera not initialised" when the camera is skipped.
 
 ### Features
 
