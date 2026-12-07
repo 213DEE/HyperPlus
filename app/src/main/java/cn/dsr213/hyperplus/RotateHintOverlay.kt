@@ -1377,12 +1377,50 @@ internal class RotateHintOverlay(
                         Log.i(TAG, "触摸：抬起 —— 滑过（$moveCount 个 MOVE，最远 ${maxDist.toInt()}px）⇒ 忽略，不转屏")
                         return true
                     }
+                    // ★★★ 多指在手 ⇒ 本次**不转屏**（2026-11-23 新增）。
+                    //
+                    //   成因：转屏会写 `USER_ROTATION` ⇒ 触发一次**全局显示重配** ⇒
+                    //   所有窗口收到 `onConfigurationChanged` ⇒ **进行中的触摸流被系统 CANCEL**。
+                    //   如果用户另一根手指正在别处滑动 / 拖拽 / 玩游戏，那一串操作会被
+                    //   硬生生掐断 —— 用户感知就是"触摸自己松开了"。
+                    //
+                    //   `pointerCount > 1` 是"另一根手指还在屏幕上"最直接的事实。
+                    //   代价：双指时点这个按钮不生效。这个按钮本来就是单指操作，
+                    //   而"打断别人的手势"的代价远大于"这次没转成"。
+                    if (event.pointerCount > 1) {
+                        Log.i(TAG, "触摸：抬起时仍有 ${event.pointerCount} 指在屏 ⇒ 放弃本次旋转（避免打断其它手势）")
+                        // 按钮留着，让用户松手后再点一次 —— 这只是"这一次不算"，不是失败。
+                        pressed = false
+                        invalidate()
+                        return true
+                    }
                     Log.i(TAG, "触摸：抬起 —— 未滑动（$moveCount 个 MOVE，最远 ${maxDist.toInt()}px）⇒ 计为点击")
                     // ★ 先收按钮再回调：回调里会写方向，屏幕可能立刻转，
                     //   窗口留在屏幕上会跟着闪一下。
                     val t = targetRotation
                     hide()
-                    runCatching { onTap(t) }.onFailure { Log.w(TAG, "点击回调异常", it) }
+                    // ★★★ 回调**延后到本次输入事件收尾之后**（2026-11-23 改）。
+                    //
+                    //   改之前是同步调 `onTap(t)` —— 它会一路走到 `writeUserRotation`，
+                    //   中间还有 **2 次 `Settings` 读 + 1 次写**（全是 binder IPC）。
+                    //   也就是说"写方向 → 屏幕旋转 → 触摸流 CANCEL"整条链**跑在
+                    //   ACTION_UP 的事件栈里**，连本次 UP 事件都还没派发完。
+                    //
+                    //   后果有两个，都是用户能摸到的：
+                    //   ① 这次点击自己的收尾被自己打断（`performClick` 的上报时序被打乱）；
+                    //   ② 屏幕旋转引发的重配把同一批次里**其它**进行中的手势一并 CANCEL。
+                    //
+                    //   `post` 让 UP 事件先完整走完（返回 true → View 收尾 → 输入系统结案），
+                    //   下一帧再开始写方向。用户感知不到这十几毫秒，但派发时序是对的。
+                    //
+                    //   ⚠️⚠️ 必须用**外层的 `main` Handler**，不能用 `View.post {}`：
+                    //     上一行 `hide()` 已经 `removeViewImmediate` 把这个 View 从窗口摘掉了，
+                    //     而 `View.post` 的 runnable 挂在 **AttachInfo 的 handler** 上 ——
+                    //     detach 之后那条消息可能**永远不执行**（或者被丢弃）⇒ 点击静默失效。
+                    //     这个坑很隐蔽：功能"有时候点了没反应"，且与时机相关、难以复现。
+                    main.post {
+                        runCatching { onTap(t) }.onFailure { Log.w(TAG, "点击回调异常", it) }
+                    }
                     return true
                 }
             }
